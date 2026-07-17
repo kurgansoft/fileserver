@@ -18,7 +18,7 @@ object EndpointImplementations {
   }
 
   val downloadRoute: Route[Clock, Nothing] = Endpoints.downloadZipEndpoint.implement(filePaths => {
-    val archiveEntriesWithStreamsAndCompressionLevels: List[(ArchiveEntry[?, ?], ZStream[Any, Throwable, Byte], Int)] = filePaths.map(
+    val archiveEntriesWithStreamsAndCompressionLevels: List[(ArchiveEntry[Option, Any], ZStream[Any, Throwable, Byte], Int)] = filePaths.map(
       { case (fileName, compressionLevel) =>
         val segments = fileName.split("/")
         val parts = NonEmptyChunk.fromIterable(segments.head, segments.tail)
@@ -28,7 +28,7 @@ object EndpointImplementations {
 
     val entriesForArchiver: List[(ArchiveEntry[Option, Any], Int, ZStream[Any, Throwable, Byte])] =
       archiveEntriesWithStreamsAndCompressionLevels.map { case (entry, stream, compressionLevel) =>
-        (entry.asInstanceOf[ArchiveEntry[Option, Any]], compressionLevel, stream)
+        (entry, compressionLevel, stream)
       }
 
     val zipStream = ZStream.fromIterable(entriesForArchiver).via(CustomZipArchiver.archive).orDie
