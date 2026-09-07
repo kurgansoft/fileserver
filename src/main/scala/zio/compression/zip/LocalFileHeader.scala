@@ -1,6 +1,8 @@
 package zio.compression.zip
 
-case class LocalFileHeader(filename: String) {
+import zio.compression.zip.CompressionMethod.DEFLATE
+
+case class LocalFileHeader(filename: String, compressionMethod: CompressionMethod = DEFLATE) {
   lazy val asByteArray: Array[Byte] = {
     import java.nio.{ByteBuffer, ByteOrder}
 
@@ -14,7 +16,7 @@ case class LocalFileHeader(filename: String) {
     buffer.putInt(0x04034b50)        // signature
     buffer.putShort(20)              // version needed (2.0)
     buffer.putShort(0x0008)          // general purpose flags (bit 3 = Data Descriptor)
-    buffer.putShort(8)               // compression method (DEFLATE)
+    buffer.putShort(compressionMethod.value)
     buffer.putShort(0)               // last mod time
     buffer.putShort(0)               // last mod date
     buffer.putInt(0)                 // CRC-32 (0 for Data Descriptor)

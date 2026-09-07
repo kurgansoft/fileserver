@@ -3,6 +3,7 @@ package zio.compression.gzip_payload_extraction
 // Adapted from zio.stream.compression.Gunzipper (zio-streams).
 
 import zio.*
+import zio.compression.zip.GzipExtractionInfo
 import zio.stream.compression.*
 import zio.stream.{ZChannel, ZPipeline}
 
@@ -34,7 +35,7 @@ class GzipPayloadExtractor private(bufferSize: Int) {
                        ): State =
     if (parseExtra) ParseExtraStep(acc, crc32, checkCrc16, commentsToSkip, nextStepFn)
     else if (commentsToSkip > 0) SkipCommentsStep(checkCrc16, crc32, commentsToSkip, nextStepFn)
-    else if (checkCrc16) CheckCrc16Step(Array.emptyByteArray, crc32.getValue(), createDecompress)
+    else if (checkCrc16) CheckCrc16Step(Array.emptyByteArray, crc32.getValue, createDecompress)
     else createDecompress()
 
   private def createDecompress(): State = {
@@ -49,12 +50,11 @@ class GzipPayloadExtractor private(bufferSize: Int) {
         val (newState, output) = state.feed(c.toArray)
         state = newState
         val extractionInfo = state match {
-          case CheckTrailerStep(_, crc, expectedIsize, compressedSize) => {
+          case CheckTrailerStep(_, crc, expectedIsize, compressedSize) =>
             val crcAsInt: Int = (crc & 0xFFFFFFFFL).toInt
-            val iSizeASInt: Int = (expectedIsize & 0xFFFFFFFFL).toInt
+            val iSizeAsInt: Int = (expectedIsize & 0xFFFFFFFFL).toInt
             val compressedSizeAsInt: Int = (compressedSize & 0xFFFFFFFFL).toInt
-            Some(GzipExtractionInfo(crcAsInt, iSizeASInt, compressedSizeAsInt))
-          } 
+            Some(GzipExtractionInfo(crcAsInt, iSizeAsInt, compressedSizeAsInt))
           case _ => None
         }
         (output, extractionInfo)
@@ -111,7 +111,7 @@ object GzipPayloadExtractor {
         }
     }
 
-  def createGunzipPipeLine(bufferSize: Int = 64 * 1024, ref: Ref[GzipExtractionInfo])(implicit trace: Trace) =
+  def createGunzipPipeLine(bufferSize: Int = 64 * 1024, ref: Ref[GzipExtractionInfo])(implicit trace: Trace): ZPipeline[Any, CompressionException, Byte, Byte] =
     ZPipeline.fromChannel(
       makeGunzipper(bufferSize, ref)
     )

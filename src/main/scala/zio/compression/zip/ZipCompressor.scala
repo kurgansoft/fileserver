@@ -1,12 +1,13 @@
 package zio.compression.zip
 
-import zio.compression.gzip_payload_extraction.{GzipExtractionInfo, GzipPayloadExtractor}
+import zio.compression.gzip_payload_extraction.GzipPayloadExtractor
+import zio.compression.zip.CompressionMethod.{DEFLATE, STORE}
 import zio.stream.ZStream
 import zio.{Ref, ZIO}
 
 object ZipCompressor {
 
-  private case class Entry(fileName: String, offset: Int = 0, gzipExtractionInfo: GzipExtractionInfo = GzipExtractionInfo())
+  private case class Entry(fileName: String, offset: Int = 0, extractionInfo: ExtractionInfo, compressionMethod: CompressionMethod = DEFLATE)
 
   private case class BookKeeper(entries: List[Entry], sizeOfTheLastEntry: Int = -1) {
     def updateEntryAtIndex(index: Int, updaterFunction: Entry => Entry): BookKeeper = {
@@ -15,71 +16,99 @@ object ZipCompressor {
     }
   }
 
-  private def createDataDescriptor(gzipExtractionInfoRef: Ref[GzipExtractionInfo]): ZIO[Any, Nothing, DataDescriptor] =
+  def create(list: List[ZipEntry]): ZStream[Any, Throwable, Byte] = ZStream.scoped(
     for {
-      gzipExtractionInfo <- gzipExtractionInfoRef.get
-      dataDescriptor = DataDescriptor(gzipExtractionInfo.crc, gzipExtractionInfo.compressedSize, gzipExtractionInfo.originalSize)
+      bookKeepingRef: Ref[BookKeeper] <- Ref.make(
+        BookKeeper(list.map(zipEntry =>
+          Entry(
+            fileName = zipEntry.fileName,
+            extractionInfo = createEmptyExtractionInfo(zipEntry.compressionMethod)
+          )
+        ))
+      )
+    } yield firstPart(list, bookKeepingRef) ++ createTocStream(bookKeepingRef)
+  ).flatten
+
+  private def createEmptyExtractionInfo(compressionMethod: CompressionMethod): ExtractionInfo = compressionMethod match {
+    case DEFLATE => GzipExtractionInfo()
+    case STORE => UncompressedExtractionInfo()
+  }
+
+  private def createDataDescriptorStream(extractionInfoRef: Ref[ExtractionInfo], dataDescriptorLength: Ref[Int]): ZStream[Any, Throwable, Byte] =
+    ZStream.fromZIO(
+      for {
+        extractionInfo <- extractionInfoRef.get
+        dataDescriptorByteArray <- createDataDescriptor(extractionInfoRef).map(_.asByteArray)
+        _ <- dataDescriptorLength.set(dataDescriptorByteArray.length)
+      } yield dataDescriptorByteArray
+    ).flatMap(ZStream.fromIterable(_))
+
+  private def createDataDescriptor(extractionInfoRef: Ref[ExtractionInfo]): ZIO[Any, Nothing, DataDescriptor] =
+    for {
+      extractionInfo <- extractionInfoRef.get
+      dataDescriptor = DataDescriptor(extractionInfo.crc, extractionInfo.compressedSize, extractionInfo.originalSize)
     } yield dataDescriptor
 
-
-   private def createDataDescriptorStream(gzipExtractionInfoRef: Ref[GzipExtractionInfo], dataDescriptorLength: Ref[Int]): ZStream[Any, Throwable, Byte] =
-     ZStream.scoped(
-       for {
-         gzipExtractionInfo <- gzipExtractionInfoRef.get
-         dataDescriptorByteArray <- createDataDescriptor(gzipExtractionInfoRef).map(_.asByteArray)
-         _ <- dataDescriptorLength.set(dataDescriptorByteArray.length)
-       } yield ZStream.fromIterable(dataDescriptorByteArray)
-     ).flatten
-
-   private def createEmptyStream(bookKeeperRef: Ref[BookKeeper],
-                                 gzipExtractionInfoRef: Ref[GzipExtractionInfo],
-                                 index: Int,
-                                 localFileHeaderLength: Int,
-                                 dataDescriptorLengthRef: Ref[Int],
-                                 lastOne: Boolean
-                                ): ZStream[Any, Throwable, Byte] =
-     ZStream.scoped(
-       for {
-         gzipExtractionInfo <- gzipExtractionInfoRef.get
-         _ <- bookKeeperRef.update(current =>
-           current.updateEntryAtIndex(index, _.copy(gzipExtractionInfo = gzipExtractionInfo))
-         )
-         dataDescriptorLength <- dataDescriptorLengthRef.get
-         _ <- ZIO.when(!lastOne)(
-           bookKeeperRef.update(current => {
-             val nextOffset = current.entries(index).offset +
-               localFileHeaderLength +
-               gzipExtractionInfo.compressedSize +
-               dataDescriptorLength
-             current.updateEntryAtIndex(index + 1, _.copy(offset = nextOffset))
-           })
-         )
-         _ <- ZIO.when(lastOne)(
-           bookKeeperRef.update(_.copy(sizeOfTheLastEntry = localFileHeaderLength +
-             gzipExtractionInfo.compressedSize +
-             dataDescriptorLength)
-           )
-         )
-       } yield ZStream.empty
-     ).flatten
+  private def createEmptyStream(bookKeeperRef: Ref[BookKeeper],
+                                extractionInfoRef: Ref[ExtractionInfo],
+                                index: Int,
+                                localFileHeaderLength: Int,
+                                dataDescriptorLengthRef: Ref[Int],
+                                lastOne: Boolean
+                               ): ZStream[Any, Throwable, Byte] =
+    ZStream.fromZIO(
+      for {
+        gzipExtractionInfo <- extractionInfoRef.get
+        _ <- bookKeeperRef.update(current =>
+          current.updateEntryAtIndex(index, _.copy(
+            extractionInfo = gzipExtractionInfo,
+            compressionMethod = gzipExtractionInfo.compressionMethod)
+          )
+        )
+        dataDescriptorLength <- dataDescriptorLengthRef.get
+        _ <- ZIO.when(!lastOne)(
+          bookKeeperRef.update(current => {
+            val nextOffset = current.entries(index).offset +
+              localFileHeaderLength +
+              gzipExtractionInfo.compressedSize +
+              dataDescriptorLength
+            current.updateEntryAtIndex(index + 1, _.copy(offset = nextOffset))
+          })
+        )
+        _ <- ZIO.when(lastOne)(
+          bookKeeperRef.update(_.copy(sizeOfTheLastEntry = localFileHeaderLength +
+            gzipExtractionInfo.compressedSize +
+            dataDescriptorLength)
+          )
+        )
+      } yield ()
+    ).drain
 
   private def createStreamFromOneFile(
-    fileName: String,
+    zipEntry: ZipEntry,
     index: Int,
-    gzipStream: ZStream[Any, Throwable, Byte],
     bookKeepingRef: Ref[BookKeeper],
     lastOne: Boolean = false
   ): ZStream[Any, Throwable, Byte] = ZStream.scoped(
     for {
       dataDescriptorLengthRef <- Ref.make[Int](-1)
-      localFileHeaderAsByteArray = LocalFileHeader(fileName).asByteArray
-      gzipExtractionInfoRef <- Ref.make(GzipExtractionInfo())
-      gzipPayloadStream = gzipStream.via(GzipPayloadExtractor.createGunzipPipeLine(ref = gzipExtractionInfoRef))
-      dataDescriptor <- createDataDescriptor(gzipExtractionInfoRef)
+      localFileHeaderAsByteArray = LocalFileHeader(zipEntry.fileName, zipEntry.compressionMethod).asByteArray
+
+      (stream, extractionInfoRef) <- zipEntry match {
+        case ZipEntry.UncompressedZipEntry(_, contentStream) => for {
+          extractionInfoRef <- Ref.make(UncompressedExtractionInfo())
+          stream = contentStream.via(UncompressedPayloadExtractor.createPipeLine(ref = extractionInfoRef))
+        } yield (stream, extractionInfoRef.asInstanceOf[Ref[ExtractionInfo]])
+        case ZipEntry.CompressedZipEntry(_ ,contentStream) => for {
+          extractionInfoRef <- Ref.make(GzipExtractionInfo())
+          stream = contentStream.via(GzipPayloadExtractor.createGunzipPipeLine(ref = extractionInfoRef))
+        } yield (stream, extractionInfoRef.asInstanceOf[Ref[ExtractionInfo]])
+      }
+      dataDescriptor <- createDataDescriptor(extractionInfoRef)
      } yield ZStream.fromIterable(localFileHeaderAsByteArray) ++
-       gzipPayloadStream ++
-       createDataDescriptorStream(gzipExtractionInfoRef, dataDescriptorLengthRef) ++
-       createEmptyStream(bookKeepingRef, gzipExtractionInfoRef, index, localFileHeaderAsByteArray.length, dataDescriptorLengthRef, lastOne)
+       stream ++
+       createDataDescriptorStream(extractionInfoRef, dataDescriptorLengthRef) ++
+       createEmptyStream(bookKeepingRef, extractionInfoRef, index, localFileHeaderAsByteArray.length, dataDescriptorLengthRef, lastOne)
    ).flatten
 
   private def createTocStream(bookKeeperRef: Ref[BookKeeper]): ZStream[Any, Throwable, Byte] = ZStream.scoped(
@@ -88,10 +117,11 @@ object ZipCompressor {
       centralDirectoryHeaders = bookKeeper.entries.map(entry =>
         CentralDirectoryHeader(
           entry.fileName,
-          entry.gzipExtractionInfo.crc,
-          entry.gzipExtractionInfo.compressedSize,
-          entry.gzipExtractionInfo.originalSize,
-          entry.offset)
+          entry.extractionInfo.crc,
+          entry.extractionInfo.compressedSize,
+          entry.extractionInfo.originalSize,
+          entry.offset,
+          entry.compressionMethod)
       )
       centralDirectoryHeadersBytes = centralDirectoryHeaders.flatMap(_.asByteArray)
       endOfCentralDirectory =
@@ -103,29 +133,18 @@ object ZipCompressor {
     } yield ZStream.fromIterable(centralDirectoryHeadersBytes ++ endOfCentralDirectory.asByteArray)
   ).flatten
 
-  private def firstPart(list: List[(String, ZStream[Any, Throwable, Byte])], bookKeeperRef: Ref[BookKeeper]): ZStream[Any, Throwable, Byte] = {
+  private def firstPart(list: List[ZipEntry], bookKeeperRef: Ref[BookKeeper]): ZStream[Any, Throwable, Byte] = {
     assert(list.nonEmpty)
 
     val withoutLast = list.take(list.size - 1)
 
     def createStreamWithIndex(index: Int) = {
-      val fileName = list(index)._1
-      val gzipStream = list(index)._2
       val lastOne = index == list.size - 1
-      createStreamFromOneFile(fileName, index, gzipStream, bookKeeperRef, lastOne)
+      createStreamFromOneFile(list(index), index, bookKeeperRef, lastOne)
     }
 
     list.indices
       .map(index => createStreamWithIndex(index))
       .reduce(_ ++ _)
   }
-
-  def create(list: List[(String, ZStream[Any, Throwable, Byte])]): ZStream[Any, Throwable, Byte] = ZStream.scoped(
-    for {
-      bookKeepingRef: Ref[BookKeeper] <- Ref.make(
-        BookKeeper(list.map(
-        { case (fileName, _) => Entry(fileName = fileName)}
-      )))
-    } yield firstPart(list, bookKeepingRef) ++ createTocStream(bookKeepingRef)
-  ).flatten
 }
